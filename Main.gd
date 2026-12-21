@@ -76,18 +76,16 @@ const ACCESSIBILITY_HOLD_TIME := 0.6
 const SETTINGS_SAVE_DELAY := 0.25
 const LOW_ENERGY_THRESHOLD := 25.0
 const LOW_ENERGY_PULSE_INTERVAL := 0.9
-const AUDIO_MIX_RATE := 22050.0
-const AUDIO_BUFFER_LENGTH := 0.25
 const AUDIO_VOLUME_DB := -4.0
 const AUDIO_MUTE_DB := -80.0
 const MAX_AUDIO_CLIPS := 12
-const MUSIC_MIX_RATE := 22050.0
-const MUSIC_BUFFER_LENGTH := 0.4
 const MUSIC_PLAYING_DB := -17.5
 const MUSIC_AMBIENT_DB := -21.0
 const MUSIC_PAUSED_DB := -25.0
-const MUSIC_BPM := 136.0
-const MUSIC_PAD_CHORD_TIME := 7.5
+const AUDIO_ASSET_DIR := "res://audio/"
+const SFX_NAMES := ["ring", "powerup", "pulse", "impact", "bomb", "hover"]
+const MUSIC_LOOP_PATH := "res://audio/music_loop.wav"
+const MUSIC_AMBIENT_PATH := "res://audio/music_ambient.wav"
 const RING_INNER_RADIUS := 1.7
 const RING_OUTER_RADIUS := 2.15
 const RING_PASS_RADIUS := 1.85
@@ -433,42 +431,18 @@ var well_core_material: StandardMaterial3D
 var well_halo_material: StandardMaterial3D
 var well_ring_materials: Array = []
 
-var synth_player: AudioStreamPlayer
-var audio_generator: AudioStreamGenerator
-var audio_playback: AudioStreamGeneratorPlayback
-var audio_clips: Array = []
-var audio_templates: Dictionary = {}
+var audio_players: Array = []
+var audio_streams: Dictionary = {}
+var audio_next_player := 0
 var muted := false
 var low_energy_pulse_timer := 0.0
 var hover_whoosh_cooldown := 0.0
 var hover_was_inside := false
 var ui_tick_cooldown := 0.0
 
-var music_player: AudioStreamPlayer
-var music_generator: AudioStreamGenerator
-var music_playback: AudioStreamGeneratorPlayback
-var music_time := 0.0
-var music_mode := 0
-var music_bass_phase := 0.0
-var music_arp_phase := 0.0
-var music_noise_state := 87654321
-var music_noise_low := 0.0
-var music_pad_phases := [0.0, 0.0, 0.0, 0.0]
+var music_loop_player: AudioStreamPlayer
+var music_ambient_player: AudioStreamPlayer
 var ring_pentatonic_ratios := [1.0, 1.12246, 1.25992, 1.49831, 1.68179]
-var music_bass_roots := [55.0, 43.65, 65.41, 49.0]
-var music_bass_pattern := [1.0, 1.0, 2.0, 1.0, 1.0, 1.5, 2.0, 1.0]
-var music_arp_notes := [
-	[440.0, 523.25, 659.25, 880.0, 659.25, 523.25, 659.25, 880.0],
-	[349.23, 440.0, 523.25, 698.46, 523.25, 440.0, 523.25, 698.46],
-	[523.25, 659.25, 783.99, 1046.5, 783.99, 659.25, 783.99, 1046.5],
-	[392.0, 493.88, 587.33, 783.99, 587.33, 493.88, 587.33, 783.99]
-]
-var music_pad_notes := [
-	[110.0, 164.81, 220.0, 261.63],
-	[87.31, 130.81, 174.61, 220.0],
-	[130.81, 196.0, 261.63, 329.63],
-	[98.0, 146.83, 196.0, 246.94]
-]
 
 
 func _ready() -> void:
@@ -488,7 +462,7 @@ func _ready() -> void:
 	_build_camera()
 	_build_reticle()
 	_build_hud()
-	_build_audio()
+	_setup_audio()
 	_set_state(State.START)
 	_update_hud()
 
@@ -500,8 +474,6 @@ func _process(delta: float) -> void:
 	if state == State.PAUSED:
 		_update_pause_menu(dt)
 		_update_settings_save(dt)
-		_fill_music_audio()
-		_fill_synth_audio()
 		_update_hud()
 		return
 	_update_ship(dt)
@@ -527,21 +499,17 @@ func _process(delta: float) -> void:
 	_update_accessibility_hover(dt)
 	_update_telemetry_download_button(dt)
 	_update_settings_save(dt)
-	_fill_music_audio()
-	_fill_synth_audio()
 	_update_hud()
 
 
 func _exit_tree() -> void:
 	if settings_dirty:
 		_save_high_score()
-	audio_clips.clear()
-	audio_playback = null
-	if synth_player != null:
-		synth_player.stop()
-	music_playback = null
-	if music_player != null:
-		music_player.stop()
+	_clear_audio_clips()
+	if music_loop_player != null:
+		music_loop_player.stop()
+	if music_ambient_player != null:
+		music_ambient_player.stop()
 
 
 func _input(event: InputEvent) -> void:
@@ -554,13 +522,30 @@ func _input(event: InputEvent) -> void:
 				elif state == State.PAUSED:
 					_resume_game()
 			elif key_event.keycode == KEY_T:
-				telemetry_enabled = not telemetry_enabled
-				telemetry_ui_revealed = true
-				if telemetry_enabled:
-					telemetry_sample_accumulator = 0.0
-				_update_telemetry_label()
+				_toggle_telemetry()
 			elif key_event.keycode == KEY_M:
 				_toggle_mute()
+		return
+	if state != State.PAUSED:
+		return
+	if event is InputEventMouseButton:
+		var mouse_event := event as InputEventMouseButton
+		if mouse_event.button_index == MOUSE_BUTTON_LEFT and mouse_event.pressed:
+			if _handle_pause_click(mouse_event.position):
+				get_viewport().set_input_as_handled()
+	elif event is InputEventScreenTouch:
+		var touch_event := event as InputEventScreenTouch
+		if touch_event.pressed:
+			if _handle_pause_click(touch_event.position):
+				get_viewport().set_input_as_handled()
+
+
+func _toggle_telemetry() -> void:
+	telemetry_enabled = not telemetry_enabled
+	telemetry_ui_revealed = telemetry_enabled
+	if telemetry_enabled:
+		telemetry_sample_accumulator = 0.0
+	_update_telemetry_label()
 
 
 func _create_shared_resources() -> void:
@@ -925,133 +910,164 @@ func _build_grid() -> void:
 	side_rail_materials.append(high_rail_material)
 
 	var lane_boundary_x := TRACK_WIDTH / 6.0
+	var module_meshes: Array = [null, null]
 	for i in range(GRID_COUNT):
+		var parity := i % 2
+		if module_meshes[parity] == null:
+			module_meshes[parity] = _build_track_module_mesh(parity == 0, lane_boundary_x)
 		var module := Node3D.new()
 		module.name = "TrackModule%02d" % i
 		module.position = Vector3(0.0, 0.0, TRACK_START_Z + float(i) * GRID_SPACING)
 		grid_root.add_child(module)
 		grid_segments.append(module)
+		var mesh_instance := MeshInstance3D.new()
+		mesh_instance.name = "MergedTrack"
+		mesh_instance.mesh = module_meshes[parity]
+		mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		module.add_child(mesh_instance)
 
-		_add_arcade_box(
-			module,
-			Vector3(TRACK_WIDTH, TRACK_FLOOR_THICKNESS, GRID_SPACING + 0.04),
-			Vector3(0.0, TRACK_FLOOR_Y - TRACK_FLOOR_THICKNESS * 0.5, 0.0),
-			track_floor_material,
-			"RunwayFloor"
+
+func _build_track_module_mesh(is_even: bool, lane_boundary_x: float) -> ArrayMesh:
+	var groups: Dictionary = {}
+	_add_merged_track_box(
+		groups,
+		Vector3(TRACK_WIDTH, TRACK_FLOOR_THICKNESS, GRID_SPACING + 0.04),
+		Vector3(0.0, TRACK_FLOOR_Y - TRACK_FLOOR_THICKNESS * 0.5, 0.0),
+		track_floor_material
+	)
+	_add_merged_track_box(
+		groups,
+		Vector3(TRACK_WIDTH, 0.035, 0.14),
+		Vector3(0.0, TRACK_FLOOR_Y + 0.02, GRID_SPACING * 0.5),
+		track_seam_material
+	)
+	for stripe_sign in [-1.0, 1.0]:
+		_add_merged_track_box(
+			groups,
+			Vector3(0.2, 0.04, GRID_SPACING - 0.9),
+			Vector3(float(stripe_sign) * lane_boundary_x, TRACK_FLOOR_Y + 0.04, 0.0),
+			track_lane_material
 		)
-		_add_arcade_box(
-			module,
-			Vector3(TRACK_WIDTH, 0.035, 0.14),
-			Vector3(0.0, TRACK_FLOOR_Y + 0.02, GRID_SPACING * 0.5),
-			track_seam_material,
-			"FloorSeam"
+		_add_merged_track_box(
+			groups,
+			Vector3(0.26, 0.05, GRID_SPACING - 0.5),
+			Vector3(float(stripe_sign) * 10.55, TRACK_FLOOR_Y + 0.045, 0.0),
+			sector_floor_material
 		)
+	for curb_sign in [-1.0, 1.0]:
+		for j in range(5):
+			var curb_yellow := (j % 2 == 0) == is_even
+			var curb_material := track_curb_yellow_material if curb_yellow else track_curb_dark_material
+			_add_merged_track_box(
+				groups,
+				Vector3(0.82, 0.4, 1.45),
+				Vector3(float(curb_sign) * (SIDE_WALL_X - 0.48), TRACK_FLOOR_Y + 0.2, -3.2 + float(j) * 1.6),
+				curb_material
+			)
+	for wall_sign in [-1.0, 1.0]:
+		var sign_x := float(wall_sign)
+		_add_merged_track_box(
+			groups,
+			Vector3(0.62, 12.2, GRID_SPACING),
+			Vector3(sign_x * (SIDE_WALL_X + 0.32), 0.0, 0.0),
+			track_wall_material
+		)
+		_add_merged_track_box(
+			groups,
+			Vector3(0.1, 11.8, 0.28),
+			Vector3(sign_x * (SIDE_WALL_X + 0.01), 0.0, 0.0),
+			track_panel_material
+		)
+		_add_merged_track_box(
+			groups,
+			Vector3(0.1, 0.22, GRID_SPACING - 0.5),
+			Vector3(sign_x * (SIDE_WALL_X - 0.03), -4.5, 0.0),
+			side_rail_materials[0]
+		)
+		_add_merged_track_box(
+			groups,
+			Vector3(0.1, 0.22, GRID_SPACING - 0.5),
+			Vector3(sign_x * (SIDE_WALL_X - 0.03), 3.6, 0.0),
+			side_rail_materials[1]
+		)
+		_add_merged_track_box(
+			groups,
+			Vector3(0.09, 0.42, GRID_SPACING - 0.3),
+			Vector3(sign_x * (SIDE_WALL_X - 0.04), -5.62, 0.0),
+			track_curb_yellow_material
+		)
+	if is_even:
+		for pillar_sign in [-1.0, 1.0]:
+			var pillar_sign_x := float(pillar_sign)
+			var pillar_x := pillar_sign_x * (SIDE_WALL_X + 0.3)
+			_add_merged_track_box(
+				groups,
+				Vector3(1.1, 12.6, 1.2),
+				Vector3(pillar_x, 0.0, 0.0),
+				track_pillar_material
+			)
+			_add_merged_track_box(
+				groups,
+				Vector3(0.12, 10.8, 0.22),
+				Vector3(pillar_sign_x * (SIDE_WALL_X - 0.52), 0.0, 0.0),
+				side_rail_materials[1]
+			)
+			_add_merged_track_box(
+				groups,
+				Vector3(1.14, 0.5, 1.24),
+				Vector3(pillar_x, -5.0, 0.0),
+				track_curb_yellow_material
+			)
+		_add_merged_track_box(
+			groups,
+			Vector3(TRACK_WIDTH + 2.2, 0.55, 0.68),
+			Vector3(0.0, 5.95, 0.0),
+			track_beam_material
+		)
+		for light_x in [-8.0, 0.0, 8.0]:
+			_add_merged_track_box(
+				groups,
+				Vector3(2.4, 0.18, 0.42),
+				Vector3(float(light_x), 5.56, 0.0),
+				track_light_material
+			)
+	return _build_merged_track_mesh(groups)
 
-		for stripe_sign in [-1.0, 1.0]:
-			_add_arcade_box(
-				module,
-				Vector3(0.2, 0.04, GRID_SPACING - 0.9),
-				Vector3(float(stripe_sign) * lane_boundary_x, TRACK_FLOOR_Y + 0.04, 0.0),
-				track_lane_material,
-				"LaneStripe"
-			)
-			_add_arcade_box(
-				module,
-				Vector3(0.26, 0.05, GRID_SPACING - 0.5),
-				Vector3(float(stripe_sign) * 10.55, TRACK_FLOOR_Y + 0.045, 0.0),
-				sector_floor_material,
-				"LaneEdgeGlow"
-			)
 
-		for curb_sign in [-1.0, 1.0]:
-			for j in range(5):
-				var curb_material := track_curb_yellow_material if (i * 5 + j) % 2 == 0 else track_curb_dark_material
-				_add_arcade_box(
-					module,
-					Vector3(0.82, 0.4, 1.45),
-					Vector3(float(curb_sign) * (SIDE_WALL_X - 0.48), TRACK_FLOOR_Y + 0.2, -3.2 + float(j) * 1.6),
-					curb_material,
-					"HazardCurb"
-				)
+func _add_merged_track_box(
+	groups: Dictionary,
+	box_size: Vector3,
+	local_position: Vector3,
+	material: StandardMaterial3D,
+	rotation_z: float = 0.0
+) -> void:
+	var key := material.get_instance_id()
+	if not groups.has(key):
+		groups[key] = {"material": material, "boxes": []}
+	var group: Dictionary = groups[key]
+	var boxes: Array = group["boxes"]
+	boxes.append({"size": box_size, "pos": local_position, "rot_z": rotation_z})
 
-		for wall_sign in [-1.0, 1.0]:
-			var sign_x := float(wall_sign)
-			_add_arcade_box(
-				module,
-				Vector3(0.62, 12.2, GRID_SPACING),
-				Vector3(sign_x * (SIDE_WALL_X + 0.32), 0.0, 0.0),
-				track_wall_material,
-				"LabWall"
-			)
-			_add_arcade_box(
-				module,
-				Vector3(0.1, 11.8, 0.28),
-				Vector3(sign_x * (SIDE_WALL_X + 0.01), 0.0, 0.0),
-				track_panel_material,
-				"WallPanelJoint"
-			)
-			_add_arcade_box(
-				module,
-				Vector3(0.1, 0.22, GRID_SPACING - 0.5),
-				Vector3(sign_x * (SIDE_WALL_X - 0.03), -4.5, 0.0),
-				side_rail_materials[0],
-				"WallRailLow"
-			)
-			_add_arcade_box(
-				module,
-				Vector3(0.1, 0.22, GRID_SPACING - 0.5),
-				Vector3(sign_x * (SIDE_WALL_X - 0.03), 3.6, 0.0),
-				side_rail_materials[1],
-				"WallRailHigh"
-			)
-			_add_arcade_box(
-				module,
-				Vector3(0.09, 0.42, GRID_SPACING - 0.3),
-				Vector3(sign_x * (SIDE_WALL_X - 0.04), -5.62, 0.0),
-				track_curb_yellow_material,
-				"WallBaseHazard"
-			)
 
-		if i % 2 == 0:
-			for pillar_sign in [-1.0, 1.0]:
-				var pillar_sign_x := float(pillar_sign)
-				var pillar_x := pillar_sign_x * (SIDE_WALL_X + 0.3)
-				_add_arcade_box(
-					module,
-					Vector3(1.1, 12.6, 1.2),
-					Vector3(pillar_x, 0.0, 0.0),
-					track_pillar_material,
-					"LabPillar"
-				)
-				_add_arcade_box(
-					module,
-					Vector3(0.12, 10.8, 0.22),
-					Vector3(pillar_sign_x * (SIDE_WALL_X - 0.52), 0.0, 0.0),
-					side_rail_materials[1],
-					"PillarAccent"
-				)
-				_add_arcade_box(
-					module,
-					Vector3(1.14, 0.5, 1.24),
-					Vector3(pillar_x, -5.0, 0.0),
-					track_curb_yellow_material,
-					"PillarHazardBand"
-				)
-			_add_arcade_box(
-				module,
-				Vector3(TRACK_WIDTH + 2.2, 0.55, 0.68),
-				Vector3(0.0, 5.95, 0.0),
-				track_beam_material,
-				"OverheadBeam"
-			)
-			for light_x in [-8.0, 0.0, 8.0]:
-				_add_arcade_box(
-					module,
-					Vector3(2.4, 0.18, 0.42),
-					Vector3(float(light_x), 5.56, 0.0),
-					track_light_material,
-					"BeamLight"
-				)
+func _build_merged_track_mesh(groups: Dictionary) -> ArrayMesh:
+	var mesh := ArrayMesh.new()
+	for key in groups.keys():
+		var group: Dictionary = groups[key]
+		var material: StandardMaterial3D = group["material"]
+		var boxes: Array = group["boxes"]
+		if boxes.is_empty():
+			continue
+		var surface := SurfaceTool.new()
+		surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+		surface.set_material(material)
+		for box in boxes:
+			var box_size: Vector3 = box["size"]
+			var box_position: Vector3 = box["pos"]
+			var rot_z: float = box["rot_z"]
+			var basis := Basis(Vector3(0.0, 0.0, 1.0), rot_z) * Basis.from_scale(box_size)
+			surface.append_from(arcade_unit_mesh, 0, Transform3D(basis, box_position))
+		surface.commit(mesh)
+	return mesh
 
 
 func _make_flat_transparent_material(color: Color, alpha: float, _energy: float = 0.0) -> StandardMaterial3D:
@@ -2763,249 +2779,79 @@ func _reset_accessibility_hover_state() -> void:
 		fill.visible = false
 
 
-func _build_audio() -> void:
-	audio_templates.clear()
-	audio_templates["ring"] = _synthesize_ring_clip()
-	audio_templates["powerup"] = _synthesize_powerup_clip()
-	audio_templates["pulse"] = _synthesize_low_pulse_clip()
-	audio_templates["impact"] = _synthesize_impact_clip()
-	audio_templates["bomb"] = _synthesize_bomb_clip()
-	audio_templates["hover"] = _synthesize_hover_clip()
-	audio_generator = AudioStreamGenerator.new()
-	audio_generator.mix_rate = AUDIO_MIX_RATE
-	audio_generator.buffer_length = AUDIO_BUFFER_LENGTH
-	synth_player = AudioStreamPlayer.new()
-	synth_player.name = "ProceduralSynth"
-	synth_player.stream = audio_generator
-	synth_player.volume_db = AUDIO_VOLUME_DB
-	add_child(synth_player)
-	synth_player.play()
-	audio_playback = synth_player.get_stream_playback() as AudioStreamGeneratorPlayback
+func _setup_audio() -> void:
+	audio_streams.clear()
+	for kind in SFX_NAMES:
+		var sfx_stream := _load_audio_stream(AUDIO_ASSET_DIR + String(kind) + ".wav")
+		if sfx_stream != null:
+			audio_streams[String(kind)] = sfx_stream
+	audio_players.clear()
+	audio_next_player = 0
+	for i in range(MAX_AUDIO_CLIPS):
+		var player := AudioStreamPlayer.new()
+		player.name = "SfxPlayer%02d" % i
+		player.volume_db = AUDIO_VOLUME_DB
+		add_child(player)
+		audio_players.append(player)
 
-	music_generator = AudioStreamGenerator.new()
-	music_generator.mix_rate = MUSIC_MIX_RATE
-	music_generator.buffer_length = MUSIC_BUFFER_LENGTH
-	music_player = AudioStreamPlayer.new()
-	music_player.name = "ArcadeRunnerMusic"
-	music_player.stream = music_generator
-	music_player.volume_db = MUSIC_AMBIENT_DB
-	add_child(music_player)
-	music_player.play()
-	music_playback = music_player.get_stream_playback() as AudioStreamGeneratorPlayback
-	_fill_music_audio()
+	music_loop_player = AudioStreamPlayer.new()
+	music_loop_player.name = "ArcadeRunnerMusic"
+	music_loop_player.volume_db = AUDIO_MUTE_DB
+	add_child(music_loop_player)
+	var loop_stream := _load_audio_stream(MUSIC_LOOP_PATH)
+	if loop_stream != null:
+		loop_stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		loop_stream.loop_begin = 0
+		loop_stream.loop_end = int(round(loop_stream.get_length() * float(loop_stream.mix_rate)))
+		music_loop_player.stream = loop_stream
+
+	music_ambient_player = AudioStreamPlayer.new()
+	music_ambient_player.name = "ArcadeAmbientMusic"
+	music_ambient_player.volume_db = AUDIO_MUTE_DB
+	add_child(music_ambient_player)
+	var ambient_stream := _load_audio_stream(MUSIC_AMBIENT_PATH)
+	if ambient_stream != null:
+		ambient_stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		ambient_stream.loop_begin = 0
+		ambient_stream.loop_end = int(round(ambient_stream.get_length() * float(ambient_stream.mix_rate)))
+		music_ambient_player.stream = ambient_stream
+
+	if not muted:
+		if music_loop_player.stream != null:
+			music_loop_player.play()
+		if music_ambient_player.stream != null:
+			music_ambient_player.play()
 	_update_audio_label()
 
 
-func _synthesize_ring_clip() -> PackedVector2Array:
-	var duration := 0.58
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var base_f := 392.0
-	var fifth_f := 587.33
-	var octave_f := 783.99
-	var delay_two := 0.045
-	var delay_tail := 0.10
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var release := clampf((duration - t) / 0.09, 0.0, 1.0)
-		var attack := clampf(t / 0.004, 0.0, 1.0)
-		var main_env := attack * exp(-t * 8.6)
-		var p1 := TAU * base_f * t
-		var pluck := sin(p1) * 0.5 + sin(p1 * 2.0) * 0.22 + sin(p1 * 3.0) * 0.11 + sin(p1 * 4.0) * 0.045
-		var t2 := maxf(0.0, t - delay_two)
-		var second_env := 0.0
-		if t >= delay_two:
-			second_env = clampf((t - delay_two) / 0.004, 0.0, 1.0) * exp(-(t - delay_two) * 8.0)
-		var p2 := TAU * fifth_f * t2
-		var second := sin(p2) * 0.46 + sin(p2 * 2.0) * 0.2 + sin(p2 * 3.0) * 0.09
-		var tail_env := 0.0
-		if t >= delay_tail:
-			tail_env = clampf((t - delay_tail) / 0.016, 0.0, 1.0) * exp(-(t - delay_tail) * 5.4)
-		var shimmer := sin(TAU * octave_f * 2.0 * t + 2.4 * sin(TAU * 11.0 * t)) * 0.13
-		shimmer += sin(TAU * octave_f * 3.0 * t + 3.0 * sin(TAU * 13.0 * t)) * 0.075
-		shimmer += sin(TAU * octave_f * 4.0 * t) * 0.035 * exp(-t * 7.0)
-		var tail := shimmer * tail_env * (0.82 + 0.18 * sin(t * 56.0))
-		var sample := (pluck * main_env * 0.56 + second * second_env * 0.46 + tail * 0.62) * release * 0.46
-		var pan := 0.14 * sin(t * 26.0 + 0.4)
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
-
-
-func _synthesize_powerup_clip() -> PackedVector2Array:
-	var duration := 0.76
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var notes := [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98]
-	var note_time := 0.085
-	var arp_end := note_time * float(notes.size())
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var sample := 0.0
-		var pan := 0.0
-		var release := clampf((duration - t) / 0.1, 0.0, 1.0)
-		if t < arp_end:
-			var note_index := mini(int(t / note_time), notes.size() - 1)
-			var local_t := t - float(note_index) * note_time
-			var frequency: float = notes[note_index]
-			var phase := TAU * frequency * local_t
-			var attack := clampf(local_t / 0.005, 0.0, 1.0)
-			var note_env := attack * exp(-local_t * 6.0)
-			var gate := 1.0
-			if note_index < notes.size() - 1:
-				gate = clampf((note_time - local_t) / 0.018, 0.0, 1.0)
-			var wave := sin(phase) * 0.58 + sin(phase * 2.0) * 0.27 + sin(phase * 3.0) * 0.1 + sin(phase * 4.0) * 0.045
-			sample = wave * note_env * gate * 0.36
-			pan = 0.28 * sin(float(note_index) * 1.05 + t * 12.0)
-		var tail_t := maxf(0.0, t - arp_end + 0.08)
-		var tail_env := 0.0
-		if t > arp_end - 0.06:
-			tail_env = clampf((t - (arp_end - 0.06)) / 0.03, 0.0, 1.0) * exp(-tail_t * 7.0)
-		var tail := sin(TAU * 2093.0 * t + 2.2 * sin(TAU * 9.0 * t)) * 0.12
-		tail += sin(TAU * 2637.02 * t + 2.8 * sin(TAU * 11.0 * t)) * 0.08
-		tail += sin(TAU * 3135.96 * t) * 0.04
-		sample += tail * tail_env * 0.52
-		sample *= release
-		pan *= 0.72
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
-
-
-func _synthesize_low_pulse_clip() -> PackedVector2Array:
-	var duration := 0.26
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var f0 := 210.0
-	var f1 := 145.0
-	var slide := 0.20
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var attack := clampf(t / 0.012, 0.0, 1.0)
-		var release := clampf((duration - t) / 0.035, 0.0, 1.0)
-		var env := attack * release * exp(-t * 7.5)
-		var phase := 0.0
-		if t < slide:
-			phase = TAU * (f0 * t + (f1 - f0) * t * t / (2.0 * slide))
-		else:
-			phase = TAU * (f0 * slide + (f1 - f0) * slide * 0.5 + f1 * (t - slide))
-		var wave := sin(phase) * 0.65 + sin(phase * 2.0) * 0.22 + sin(phase * 0.5) * 0.13
-		var sample := wave * env * 0.30
-		var pan := 0.05 * sin(t * 11.0)
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
-
-
-func _synthesize_impact_clip() -> PackedVector2Array:
-	var duration := 0.56
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var f0 := 118.0
-	var f1 := 33.0
-	var slide := 0.34
-	var noise_state := 1357924681
-	var low_noise := 0.0
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var attack := clampf(t / 0.004, 0.0, 1.0)
-		var release := clampf((duration - t) / 0.08, 0.0, 1.0)
-		var boom_env := attack * release * exp(-t * 5.4)
-		var phase := 0.0
-		if t < slide:
-			phase = TAU * (f0 * t + (f1 - f0) * t * t / (2.0 * slide))
-		else:
-			phase = TAU * (f0 * slide + (f1 - f0) * slide * 0.5 + f1 * (t - slide))
-		var sub := sin(phase) * 0.72 + sin(phase * 2.0) * 0.16 + sin(phase * 0.5) * 0.12
-		noise_state = (noise_state * 1664525 + 1013904223) & 0x7fffffff
-		var white := float(noise_state) / 1073741823.5 - 1.0
-		low_noise += (white - low_noise) * 0.18
-		var high_noise := white - low_noise
-		var burst_env := clampf(t / 0.003, 0.0, 1.0) * exp(-t * 9.0) * release
-		var band := low_noise * 0.55 + high_noise * 0.95
-		var burst := band * burst_env * (0.65 + 0.35 * sin(TAU * 68.0 * t))
-		var click := sin(TAU * 1850.0 * t) * exp(-t * 75.0) * 0.28 * release
-		var sample := (sub * boom_env * 0.72 + burst * 0.42 + click) * 0.72
-		var pan := 0.035 * sin(t * 15.0)
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
-
-
-func _synthesize_bomb_clip() -> PackedVector2Array:
-	var duration := 0.92
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var f0 := 78.0
-	var f1 := 25.0
-	var slide := 0.5
-	var noise_state := 246813579
-	var low_noise := 0.0
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var attack := clampf(t / 0.003, 0.0, 1.0)
-		var release := clampf((duration - t) / 0.14, 0.0, 1.0)
-		var boom_env := attack * release * exp(-t * 3.7)
-		var phase := 0.0
-		if t < slide:
-			phase = TAU * (f0 * t + (f1 - f0) * t * t / (2.0 * slide))
-		else:
-			phase = TAU * (f0 * slide + (f1 - f0) * slide * 0.5 + f1 * (t - slide))
-		var sub := sin(phase) * 0.78 + sin(phase * 2.0) * 0.18 + sin(phase * 0.5) * 0.12
-		noise_state = (noise_state * 1664525 + 1013904223) & 0x7fffffff
-		var white := float(noise_state) / 1073741823.5 - 1.0
-		low_noise += (white - low_noise) * 0.11
-		var high_noise := white - low_noise
-		var crack_env := clampf(t / 0.0015, 0.0, 1.0) * exp(-t * 17.0) * release
-		var crack := high_noise * crack_env * 0.55 + sin(TAU * 1900.0 * t) * exp(-t * 62.0) * 0.18 * release
-		var burst_env := clampf((t - 0.012) / 0.028, 0.0, 1.0) * exp(-maxf(0.0, t - 0.012) * 7.2) * release
-		var burst := (low_noise * 0.62 + high_noise * 0.72) * burst_env
-		var hiss_env := clampf((t - 0.05) / 0.12, 0.0, 1.0) * exp(-maxf(0.0, t - 0.05) * 5.4) * release
-		var sizzle := (high_noise * 0.34 + white * 0.16) * hiss_env
-		var sample := (sub * boom_env * 0.78 + burst * 0.46 + crack * 0.5 + sizzle * 0.2) * 0.9
-		var pan := 0.12 * sin(t * 22.0)
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
-
-
-func _synthesize_hover_clip() -> PackedVector2Array:
-	var duration := 0.24
-	var frames := int(duration * AUDIO_MIX_RATE)
-	var clip := PackedVector2Array()
-	clip.resize(frames)
-	var noise_state := 987654321
-	var low_noise := 0.0
-	for i in range(frames):
-		var t := float(i) / AUDIO_MIX_RATE
-		var release := clampf((duration - t) / 0.07, 0.0, 1.0)
-		var tick_env := clampf(t / 0.005, 0.0, 1.0) * exp(-t * 24.0)
-		var tick_phase := TAU * (640.0 * t + 260.0 * t * t)
-		var tick := sin(tick_phase) * 0.42 + sin(tick_phase * 2.0) * 0.12
-		noise_state = (noise_state * 1103515245 + 12345) & 0x7fffffff
-		var white := float(noise_state) / 1073741823.5 - 1.0
-		low_noise += (white - low_noise) * 0.16
-		var high_noise := white - low_noise
-		var whoosh_env := clampf(t / 0.026, 0.0, 1.0) * exp(-maxf(0.0, t - 0.022) * 11.0)
-		var whoosh := (white * 0.22 + high_noise * 0.55 + low_noise * 0.6) * whoosh_env * 0.42
-		var sample := tick * tick_env * release * 0.5 + whoosh
-		var pan := 0.1 * sin(t * 30.0)
-		clip[i] = Vector2(sample * (1.0 - pan), sample * (1.0 + pan))
-	return clip
+func _load_audio_stream(path: String) -> AudioStreamWAV:
+	if not ResourceLoader.exists(path):
+		return null
+	var resource := load(path)
+	if resource is AudioStreamWAV:
+		var stream := resource as AudioStreamWAV
+		stream.loop_mode = AudioStreamWAV.LOOP_DISABLED
+		return stream
+	return null
 
 
 func _play_audio_clip(kind: String, pitch: float = 1.0, gain: float = 1.0) -> void:
-	if muted or not audio_templates.has(kind):
+	if muted or audio_players.is_empty() or not audio_streams.has(kind):
 		return
-	if audio_clips.size() >= MAX_AUDIO_CLIPS:
-		audio_clips.remove_at(0)
-	audio_clips.append({
-		"samples": audio_templates[kind],
-		"position": 0.0,
-		"pitch": clampf(pitch, 0.5, 2.5),
-		"gain": gain,
-		"done": false
-	})
+	var player: AudioStreamPlayer = null
+	for candidate in audio_players:
+		var candidate_player := candidate as AudioStreamPlayer
+		if candidate_player != null and not candidate_player.playing:
+			player = candidate_player
+			break
+	if player == null:
+		player = audio_players[audio_next_player] as AudioStreamPlayer
+		audio_next_player = (audio_next_player + 1) % audio_players.size()
+	player.stop()
+	player.stream = audio_streams[kind]
+	player.pitch_scale = clampf(pitch, 0.5, 2.5)
+	player.volume_db = AUDIO_VOLUME_DB + linear_to_db(maxf(gain, 0.001))
+	player.play()
 
 
 func _play_ui_tick(pitch: float = 1.0) -> void:
@@ -3026,188 +2872,54 @@ func _update_low_energy_audio(delta: float) -> void:
 		low_energy_pulse_timer = 0.0
 
 
-func _fill_synth_audio() -> void:
-	if audio_playback == null or muted:
-		return
-	var frames := audio_playback.get_frames_available()
-	if frames <= 0:
-		return
-	for _frame in range(frames):
-		var left := 0.0
-		var right := 0.0
-		for i in range(audio_clips.size()):
-			var voice: Dictionary = audio_clips[i]
-			if voice["done"]:
-				continue
-			var samples: PackedVector2Array = voice["samples"]
-			var position := float(voice["position"])
-			var index := int(position)
-			if index >= samples.size():
-				voice["done"] = true
-				continue
-			var sample := samples[index]
-			var voice_gain := float(voice["gain"])
-			left += sample.x * voice_gain
-			right += sample.y * voice_gain
-			voice["position"] = position + float(voice["pitch"])
-		audio_playback.push_frame(Vector2(_soft_limit(left), _soft_limit(right)))
-	for i in range(audio_clips.size() - 1, -1, -1):
-		var done_voice: Dictionary = audio_clips[i]
-		if done_voice["done"]:
-			audio_clips.remove_at(i)
-
-
 func _apply_music_state(previous_state: int = -1) -> void:
-	if music_player == null:
+	if music_loop_player == null or music_ambient_player == null:
 		return
+	var entering_play := state == State.PLAYING and previous_state != State.PAUSED and previous_state != State.PLAYING
+	if muted:
+		music_loop_player.volume_db = AUDIO_MUTE_DB
+		music_ambient_player.volume_db = AUDIO_MUTE_DB
+		return
+	if music_loop_player.stream != null and not music_loop_player.playing:
+		music_loop_player.play()
+	if music_ambient_player.stream != null and not music_ambient_player.playing:
+		music_ambient_player.play()
+	if entering_play and music_loop_player.stream != null:
+		music_loop_player.stop()
+		music_loop_player.play(0.0)
 	if state == State.PLAYING:
-		if previous_state != State.PAUSED and previous_state != State.PLAYING:
-			music_time = 0.0
-			music_bass_phase = 0.0
-			music_arp_phase = 0.0
-		music_mode = 1
-		music_player.volume_db = MUSIC_PLAYING_DB
+		music_loop_player.volume_db = MUSIC_PLAYING_DB
+		music_ambient_player.volume_db = AUDIO_MUTE_DB
 	elif state == State.PAUSED:
-		music_mode = 0
-		music_player.volume_db = MUSIC_PAUSED_DB
+		music_loop_player.volume_db = AUDIO_MUTE_DB
+		music_ambient_player.volume_db = MUSIC_PAUSED_DB
 	else:
-		music_mode = 0
-		music_player.volume_db = MUSIC_AMBIENT_DB
-
-
-func _fill_music_audio() -> void:
-	if music_playback == null or muted:
-		return
-	var frames := music_playback.get_frames_available()
-	if frames <= 0:
-		return
-	var dt := 1.0 / MUSIC_MIX_RATE
-	var step_time := 60.0 / MUSIC_BPM / 4.0
-	var chord_time := step_time * 16.0
-	for _frame in range(frames):
-		var t := music_time
-		var left := 0.0
-		var right := 0.0
-		music_noise_state = (music_noise_state * 1664525 + 1013904223) & 0x7fffffff
-		var white := float(music_noise_state) / 1073741823.5 - 1.0
-		music_noise_low += (white - music_noise_low) * 0.12
-		var high_noise := white - music_noise_low
-		if music_mode == 1:
-			var step_pos: float = t / step_time
-			var step_index := int(floorf(step_pos)) % 16
-			var step_t: float = (step_pos - floorf(step_pos)) * step_time
-			var chord_index := int(floorf(t / chord_time)) % 4
-
-			var kick_active := step_index == 0 or step_index == 4 or step_index == 8 or step_index == 12 or step_index == 14
-			if kick_active:
-				var kick_phase: float = TAU * (52.0 * step_t + 3.0 * (1.0 - exp(-step_t * 40.0)))
-				var kick_env: float = clampf(step_t / 0.002, 0.0, 1.0) * exp(-step_t * 15.0)
-				var kick: float = sin(kick_phase) * kick_env * 0.34
-				left += kick
-				right += kick
-
-			if step_index == 4 or step_index == 12:
-				var snare_env := clampf(step_t / 0.002, 0.0, 1.0) * exp(-step_t * 20.0)
-				var snare_body := sin(TAU * 186.0 * step_t) * exp(-step_t * 28.0) * 0.11
-				var snare_noise := high_noise * snare_env * 0.19
-				left += snare_body + snare_noise
-				right += snare_body + snare_noise * 0.92
-
-			var hat_env := clampf(step_t / 0.0015, 0.0, 1.0) * exp(-step_t * 58.0)
-			var hat_gain := 0.094 if step_index % 2 == 1 else 0.052
-			var hat := high_noise * hat_env * hat_gain
-			left += hat * 0.9
-			right += hat * 1.1
-
-			var bass_freq: float = float(music_bass_roots[chord_index]) * float(music_bass_pattern[step_index % music_bass_pattern.size()])
-			music_bass_phase += TAU * bass_freq * dt
-			var bass_env := clampf(step_t / 0.004, 0.0, 1.0) * clampf((step_time - step_t) / 0.022, 0.0, 1.0) * exp(-step_t * 6.2)
-			var bass_wave := sin(music_bass_phase) * 0.64 + sin(music_bass_phase * 2.0) * 0.22 + sin(music_bass_phase * 3.0) * 0.08
-			var bass_sample := bass_wave * bass_env * 0.19
-			left += bass_sample
-			right += bass_sample
-
-			var arp_index := step_index % 8
-			var arp_freq: float = float(music_arp_notes[chord_index][arp_index])
-			music_arp_phase += TAU * arp_freq * dt
-			var arp_env := clampf(step_t / 0.004, 0.0, 1.0) * clampf((step_time - step_t) / 0.018, 0.0, 1.0) * exp(-step_t * 9.0)
-			var arp_wave := sin(music_arp_phase) * 0.62 + sin(music_arp_phase * 2.0) * 0.23 + sin(music_arp_phase * 3.0) * 0.08
-			var arp_sample := arp_wave * arp_env * 0.072
-			var arp_pan := 0.42 if (step_index % 2 == 0) else -0.42
-			left += arp_sample * (1.0 - arp_pan)
-			right += arp_sample * (1.0 + arp_pan)
-
-			var pad_pos: float = t / chord_time
-			var pad_t: float = (pad_pos - floorf(pad_pos)) * chord_time
-			var pad_env: float = pow(maxf(sin(PI * clampf(pad_t / chord_time, 0.0, 1.0)), 0.0), 1.2)
-			var chord: Array = music_pad_notes[chord_index]
-			for v in range(chord.size()):
-				var pad_freq: float = chord[v]
-				music_pad_phases[v] = float(music_pad_phases[v]) + TAU * pad_freq * dt
-				var pad_phase := float(music_pad_phases[v])
-				var pad_voice := sin(pad_phase) * 0.6 + sin(pad_phase * 2.0) * 0.09
-				var pad_pan := -0.42 + 0.84 * float(v) / 3.0
-				var pad_sample := pad_voice * pad_env * 0.035
-				left += pad_sample * (1.0 - pad_pan)
-				right += pad_sample * (1.0 + pad_pan)
-		else:
-			var chord_pos := t / MUSIC_PAD_CHORD_TIME
-			var chord_index := int(floor(chord_pos)) % 4
-			var local_t: float = (chord_pos - floor(chord_pos)) * MUSIC_PAD_CHORD_TIME
-			var pad_env := pow(maxf(sin(PI * clampf(local_t / MUSIC_PAD_CHORD_TIME, 0.0, 1.0)), 0.0), 1.35)
-			var lfo := 0.86 + 0.14 * sin(t * 0.42)
-			var chord: Array = music_pad_notes[chord_index]
-			for v in range(chord.size()):
-				var freq: float = chord[v]
-				music_pad_phases[v] = float(music_pad_phases[v]) + TAU * freq * dt
-				var ph := float(music_pad_phases[v])
-				var voice := sin(ph) * 0.58 + sin(ph * 2.0) * 0.1 + sin(ph * 3.0) * 0.035
-				var pan := -0.32 + 0.64 * float(v) / 3.0
-				var vs := voice * pad_env * lfo * 0.052
-				left += vs * (1.0 - pan)
-				right += vs * (1.0 + pan)
-			var shimmer := sin(TAU * 0.55 * t) * 0.025 * pad_env
-			left += shimmer
-			right -= shimmer
-		music_time += dt
-		music_playback.push_frame(Vector2(_soft_limit(left), _soft_limit(right)))
-
-
-func _soft_limit(value: float) -> float:
-	if value > 0.8:
-		return 0.8 + 0.15 * tanh((value - 0.8) / 0.15)
-	if value < -0.8:
-		return -0.8 - 0.15 * tanh((-value - 0.8) / 0.15)
-	return value
+		music_loop_player.volume_db = AUDIO_MUTE_DB
+		music_ambient_player.volume_db = MUSIC_AMBIENT_DB
 
 
 func _clear_audio_clips() -> void:
-	audio_clips.clear()
+	for player in audio_players:
+		var sfx_player := player as AudioStreamPlayer
+		if sfx_player != null:
+			sfx_player.stop()
 	low_energy_pulse_timer = 0.0
 
 
 func _toggle_mute() -> void:
 	muted = not muted
 	_clear_audio_clips()
-	if synth_player != null:
-		if muted:
-			synth_player.volume_db = AUDIO_MUTE_DB
-			synth_player.stop()
-			audio_playback = null
-		else:
-			synth_player.volume_db = AUDIO_VOLUME_DB
-			synth_player.play()
-			audio_playback = synth_player.get_stream_playback() as AudioStreamGeneratorPlayback
-	if music_player != null:
-		if muted:
-			music_player.volume_db = AUDIO_MUTE_DB
-			music_player.stop()
-			music_playback = null
-		else:
-			_apply_music_state(state)
-			music_player.play()
-			music_playback = music_player.get_stream_playback() as AudioStreamGeneratorPlayback
-			_fill_music_audio()
+	if muted:
+		if music_loop_player != null:
+			music_loop_player.stop()
+		if music_ambient_player != null:
+			music_ambient_player.stop()
+	else:
+		if music_loop_player != null and music_loop_player.stream != null and not music_loop_player.playing:
+			music_loop_player.play()
+		if music_ambient_player != null and music_ambient_player.stream != null and not music_ambient_player.playing:
+			music_ambient_player.play()
+		_apply_music_state(state)
 	_update_audio_label()
 
 
@@ -6342,14 +6054,92 @@ func _pause_game() -> void:
 func _resume_game() -> void:
 	if state != State.PAUSED:
 		return
+	get_tree().paused = false
 	_set_state(State.PLAYING)
 
 
 func _quit_from_pause() -> void:
 	if state != State.PAUSED:
 		return
+	get_tree().paused = false
 	_save_high_score()
-	get_tree().quit()
+	_clear_audio_clips()
+	_clear_entities()
+	_clear_sparks()
+	low_energy_pulse_timer = 0.0
+	score = 0
+	combo = 1
+	reticle_align = 0.0
+	energy = 100.0
+	speed = START_SPEED
+	run_time = 0.0
+	shake_time = 0.0
+	shake_power = 0.0
+	hit_flash_alpha = 0.0
+	telemetry_rows.clear()
+	telemetry_exported = false
+	telemetry_sample_accumulator = 0.0
+	telemetry_error_sum = 0.0
+	ring_spawn_timer = 0.8
+	obstacle_spawn_timer = ARCADE_HAZARD_START
+	obstacle_bag.clear()
+	arcade_obstacle_count = 0
+	statue_spawn_timer = STATUE_SPAWN_START
+	powerup_timers = [0.0, 0.0, 0.0]
+	powerup_spawn_timer = POWERUP_SPAWN_START
+	powerup_bag.clear()
+	laser_gate_spawn_timer = LASER_GATE_SPAWN_START
+	blade_cross_timer = BLADE_SPAWN_START
+	iris_spawn_timer = IRIS_SPAWN_START
+	well_spawn_timer = WELL_SPAWN_START
+	hover_whoosh_cooldown = 0.0
+	ui_tick_cooldown = 0.0
+	hover_progress = 0.0
+	hover_was_inside = false
+	sector = 1
+	sector_rings = 0
+	sector_banner_time = 0.0
+	if sector_banner_label != null:
+		sector_banner_label.visible = false
+		sector_banner_label.modulate.a = 1.0
+	elimination_banner_time = 0.0
+	elimination_banner_queue.clear()
+	if elimination_banner_label != null:
+		elimination_banner_label.visible = false
+		elimination_banner_label.modulate.a = 1.0
+	_apply_sector_palette(0)
+	_reset_rivals()
+	ship.position = Vector3.ZERO
+	ship.rotation = Vector3.ZERO
+	ship_velocity = Vector3.ZERO
+	camera_base_pos = Vector3(0.0, 2.0, 7.5)
+	camera.position = camera_base_pos
+	camera.fov = BASE_FOV
+	camera.look_at(Vector3(0.0, 0.5, -10.0), Vector3.UP)
+	_set_state(State.START)
+	_update_hud()
+
+
+func _handle_pause_click(mouse_pos: Vector2) -> bool:
+	if state != State.PAUSED:
+		return false
+	for entry in pause_buttons:
+		var panel: Panel = entry["panel"]
+		if panel.get_global_rect().has_point(mouse_pos):
+			entry["hold"] = 0.0
+			_render_pause_button(entry)
+			_activate_pause_action(String(entry["action"]))
+			return true
+	return false
+
+
+func _activate_pause_action(action: String) -> void:
+	if state != State.PAUSED:
+		return
+	if action == "resume":
+		_resume_game()
+	elif action == "quit":
+		_quit_from_pause()
 
 
 func _update_pause_entry(delta: float) -> bool:
@@ -6407,11 +6197,7 @@ func _apply_pause_menu_at(delta: float, mouse_pos: Vector2) -> void:
 		if hold >= PAUSE_SELECT_TIME:
 			entry["hold"] = 0.0
 			_render_pause_button(entry)
-			var action := String(entry["action"])
-			if action == "resume":
-				_resume_game()
-			elif action == "quit":
-				_quit_from_pause()
+			_activate_pause_action(String(entry["action"]))
 			return
 
 
